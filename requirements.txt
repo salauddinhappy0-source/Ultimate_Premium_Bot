@@ -1,0 +1,7 @@
+python-telegram-bot==21.10
+pyotp==2.9.0
+cryptography==44.0.3
+zxing-cpp==3.2.3
+Pillow==13.0.0
+segno==1.6.6
+aiohttp==3.12.14
