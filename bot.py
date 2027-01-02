@@ -2316,6 +2316,14 @@ class Database:
             (user_id, user_id))
         self.conn.commit()
 
+    def list_gmail_otp_history(self, user_id: int,
+                               limit: int = 30) -> list[sqlite3.Row]:
+        """All forwarded Gmail codes for this user, newest first
+        (the app Inbox merges these with Temporary Email codes)."""
+        return self.conn.execute(
+            "SELECT * FROM gmail_otp_history WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT ?", (user_id, limit)).fetchall()
+
     def list_dot_inbox(self, user_id: int, original_id: int,
                        offset: int = 0,
                        limit: int = 10) -> list[sqlite3.Row]:
@@ -11963,10 +11971,10 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE='ultimatex-v2';
+const CACHE='ultimatex-v3';
 self.addEventListener('install',e=>{self.skipWaiting();
  e.waitUntil(caches.open(CACHE).then(c=>c.addAll(['/','/manifest.webmanifest','/icon-192.png','/icon-512.png'])));});
-self.addEventListener('activate',e=>{e.waitUntil(clients.claim());});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>clients.claim()));});
 self.addEventListener('fetch',e=>{
  const u=new URL(e.request.url);
  // Never cache API/auth: codes and mail must always be live.
@@ -12095,6 +12103,46 @@ def _restore_backup_payload(st: BotState, uid: int,
                        f"{combine_restored} Combined ACC."}
 
 
+def _display_sender(sender: str, subject: str) -> str:
+    """App display sender: cleaned sender, else the project
+    named in the subject (e.g. "Welcome to LBank!"), so app
+    rows do not read From: Unknown when the subject says it.
+    App-only; bot messages are unchanged."""
+    return (_clean_mail_sender(sender or "")
+            or project_from_mail("", subject or "") or "")
+
+
+def _unified_inbox_items(st: BotState, uid: int,
+                         limit: int = 50) -> list[dict]:
+    """App Inbox: Gmail codes + Temporary Email codes together,
+    newest first. Both are already stored (gmail_otp_history
+    and temp_messages), so no bot behaviour changes."""
+    items = []
+    for r in st.db.list_gmail_otp_history(uid, limit=limit):
+        items.append({
+            "source": "gmail", "source_label": "📩 Gmail",
+            "sender": _display_sender(r["sender"] or "", r["subject"] or ""),
+            "subject": _clean_mail_field(r["subject"] or ""),
+            "email": r["recipient"], "otp": r["code"],
+            "received_at": r["received_at"] or ""})
+    for r in st.db.list_temp_otp_history(uid, limit=limit):
+        items.append({
+            "source": "temp",
+            "source_label": "📧 Temporary Email",
+            "sender": _display_sender(r["sender"] or "", r["subject"] or ""),
+            "subject": _clean_mail_field(r["subject"] or ""),
+            "email": r["email"], "otp": r["otp"],
+            "received_at": r["received_at"] or ""})
+    def _when(item):
+        try:
+            return datetime.fromisoformat(
+                item["received_at"].replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+    items.sort(key=_when, reverse=True)
+    return items[:limit]
+
+
 def build_web_app(st: BotState) -> web.Application:
     app = web.Application(client_max_size=MAX_QR_UPLOAD_BYTES + 1024 * 1024)
 
@@ -12147,7 +12195,10 @@ def build_web_app(st: BotState) -> web.Application:
     def _accounts_state(uid):
         accounts = []
         remaining = 30 - int(time.time() % 30)
-        for row in st.db.all_accounts(uid):
+        # App only: newest account first (bot list order is
+        # unchanged — all_accounts stays name-sorted there).
+        for row in sorted(st.db.all_accounts(uid),
+                          key=lambda r: r["id"], reverse=True):
             secret = st.decrypt_cached(row["secret_enc"])
             if secret is None:
                 accounts.append({"id": row["id"], "name": row["name"],
@@ -12278,6 +12329,13 @@ def build_web_app(st: BotState) -> web.Application:
             "ok": True, "parts": len(urls),
             "images": [f"/api/export?part={i}" for i in range(1, len(urls) + 1)]})
 
+    async def api_inbox(request):
+        uid = _require_uid(request)
+        if uid is None:
+            return _json_error("Not logged in.", 401)
+        items = await offload(_unified_inbox_items, st, uid)
+        return web.json_response({"ok": True, "items": items})
+
     async def api_logout(request):
         if request.headers.get("X-Requested-With") != "fetch":
             return _json_error("Bad request.", 400)
@@ -12326,13 +12384,13 @@ def build_web_app(st: BotState) -> web.Application:
             } for r in st.db.list_temp_emails(uid, all_accounts=True)],
             "inbox": [{
                 "id": r["id"], "email": r["email"],
-                "sender": _clean_mail_sender(r["sender"] or ""),
+                "sender": _display_sender(r["sender"] or "", r["subject"] or ""),
                 "subject": _clean_mail_field(r["subject"] or ""),
                 "otp": r["otp"], "received_at": r["received_at"],
             } for r in st.db.list_temp_messages(uid, limit=30)],
             "history": [{
                 "id": r["id"], "email": r["email"],
-                "sender": _clean_mail_sender(r["sender"] or ""),
+                "sender": _display_sender(r["sender"] or "", r["subject"] or ""),
                 "subject": _clean_mail_field(r["subject"] or ""),
                 "otp": r["otp"], "received_at": r["received_at"],
             } for r in st.db.list_temp_otp_history(uid, limit=30)],
@@ -12348,13 +12406,13 @@ def build_web_app(st: BotState) -> web.Application:
             "instant_check": st.db.get_temp_instant_check(uid),
             "inbox": [{
                 "id": r["id"], "email": r["email"],
-                "sender": _clean_mail_sender(r["sender"] or ""),
+                "sender": _display_sender(r["sender"] or "", r["subject"] or ""),
                 "subject": _clean_mail_field(r["subject"] or ""),
                 "otp": r["otp"], "received_at": r["received_at"],
             } for r in st.db.list_temp_messages(uid, limit=30)],
             "history": [{
                 "id": r["id"], "email": r["email"],
-                "sender": _clean_mail_sender(r["sender"] or ""),
+                "sender": _display_sender(r["sender"] or "", r["subject"] or ""),
                 "subject": _clean_mail_field(r["subject"] or ""),
                 "otp": r["otp"], "received_at": r["received_at"],
             } for r in st.db.list_temp_otp_history(uid, limit=30)],
@@ -12936,6 +12994,7 @@ def build_web_app(st: BotState) -> web.Application:
     app.router.add_get("/auth/telegram", auth_telegram)
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/accounts", api_accounts)
+    app.router.add_get("/api/inbox", api_inbox)
     app.router.add_post("/api/add", api_add)
     app.router.add_post("/api/add-qr", api_add_qr)
     app.router.add_post("/api/rename", api_rename)
@@ -13023,8 +13082,8 @@ button.wide{width:100%;margin:5px 0}.row{display:flex;gap:8px;flex-wrap:wrap;ali
 .bar>div{height:100%;background:linear-gradient(90deg,#00e0ff,#0077ff);transition:width 1s linear}
 #msg{white-space:pre-wrap;margin:10px 0;font-size:14px;position:sticky;top:8px;z-index:5;background:rgba(5,20,40,.92);border-radius:10px;padding:10px;display:none}
 #msg.err{color:#ffb3b3}#msg.ok{color:#8ff0b3}
-nav{position:fixed;left:0;right:0;bottom:0;background:rgba(5,16,34,.96);border-top:1px solid rgba(90,200,255,.25);display:grid;grid-template-columns:repeat(5,1fr);padding:8px 4px calc(8px + env(safe-area-inset-bottom));z-index:10}
-nav button{background:transparent;color:#bfe6ff;font-size:12px;padding:8px 2px}nav button.on{background:rgba(0,150,255,.25);color:#fff}
+nav{position:fixed;left:0;right:0;bottom:0;background:rgba(5,16,34,.96);border-top:1px solid rgba(90,200,255,.25);display:grid;grid-template-columns:repeat(6,1fr);padding:8px 4px calc(8px + env(safe-area-inset-bottom));z-index:10}
+nav button{background:transparent;color:#bfe6ff;font-size:11px;white-space:nowrap;padding:8px 2px}nav button.on{background:rgba(0,150,255,.25);color:#fff}
 .hidden{display:none!important}footer{text-align:center;color:#7fa8c9;font-size:13px;margin:22px 0}
 img.qr{width:100%;max-width:340px;display:block;margin:12px auto;border-radius:12px;background:#fff;padding:8px}
 pre{white-space:pre-wrap;word-break:break-word;font-family:inherit}
@@ -13032,6 +13091,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-family:inherit}
 <div class="hero"><img src="/icon-512.png" alt="">
 <h1>✨ Welcome to Ultimate Premium Bot ✨</h1></div>
 <p class="sub">🔐 <b>Authenticator</b> — your 2FA codes<br>
+📥 <b>Inbox</b> — Gmail + Temporary Email codes together<br>
 📧 <b>Temporary Email</b> — disposable addresses + OTP<br>
 📩 <b>Gmail OTP</b> — verification codes from your Gmails<br>
 🔗 <b>Combined ACC</b> — email + Authenticator together<br><br>
@@ -13047,19 +13107,26 @@ Use the menu buttons below. Your data is private to you.<br><br>
 <button class="ghost" id="install">📲 Install App</button><button class="ghost" id="logout">Logout</button></div></div>
 
 <section id="tab-auth">
+<div class="card"><b>➕ Add Account</b><p class="small">Paste a secret key, otpauth:// URL, or migration link — it adds automatically:</p>
+<textarea id="addtext" rows="2" placeholder="Secret key / otpauth://..."></textarea>
+<div class="row"><button id="addbtn">Add</button>
+<button type="button" class="ghost" id="qrbtn">📷 QR photo</button></div>
+<input type="file" id="qrfile" accept="image/*" hidden></div>
 <div class="card"><h2>🔐 Authenticator</h2>
 <div class="bar"><div id="barfill"></div></div><div class="small"><span id="remain"></span>s — tap a code to copy</div>
 <input id="search" placeholder="🔎 Search accounts..."><div id="authlist"></div></div>
-<div class="card"><b>➕ Add Account</b><p class="small">Paste a secret key, otpauth:// URL, or migration link:</p>
-<textarea id="addtext" rows="2" placeholder="Secret key / otpauth://..."></textarea>
-<div class="row"><button id="addbtn">Add</button>
-<label class="ghost" style="text-align:center;border:1px solid rgba(90,200,255,.4);border-radius:10px;padding:11px;cursor:pointer">📷 QR photo<input type="file" id="qrfile" accept="image/*" class="hidden"></label></div></div>
 <div class="card"><b>📤 Export / 📥 Import / 💾 Backup</b>
 <p class="small">Anyone with an export QR or backup can generate your codes — keep them private.</p>
 <button class="ghost wide" id="exportbtn">📤 Export QR</button><div id="exportbox"></div>
 <button class="ghost wide" onclick="location.href='/api/backup'">💾 Backup</button>
 <label class="ghost" style="display:block;text-align:center;border:1px solid rgba(90,200,255,.4);border-radius:10px;padding:11px;cursor:pointer;margin:5px 0">📥 Import / Restore backup file<input type="file" id="restorefile" accept=".json,application/json" class="hidden"></label>
 <button class="danger wide" id="deleteallbtn">🗑 Delete All</button></div>
+</section>
+
+<section id="tab-inbox" class="hidden">
+<div class="card"><h2>📥 Inbox</h2>
+<p class="small">Gmail and Temporary Email codes together, newest first. Tap a code to copy.</p>
+<div id="unifiedinbox"></div></div>
 </section>
 
 <section id="tab-temp" class="hidden">
@@ -13104,15 +13171,16 @@ Use the menu buttons below. Your data is private to you.<br><br>
 </div>
 <footer>Made by Salauddin Hossain</footer></div>
 <nav id="bottomnav" class="hidden">
-<button data-tab="auth" class="on">🔐<br>Authenticator</button>
-<button data-tab="temp">📧<br>Temporary Email</button>
+<button data-tab="auth" class="on">🔐<br>Auth</button>
+<button data-tab="inbox">📥<br>Inbox</button>
+<button data-tab="temp">📧<br>Temp</button>
 <button data-tab="gmail">📩<br>Gmail</button>
-<button data-tab="combined">🔗<br>Combined ACC</button>
+<button data-tab="combined">🔗<br>Combined</button>
 <button data-tab="about">ℹ️<br>About</button></nav>
 <script>
 const $=id=>document.getElementById(id);
 let accounts=[],remaining=30,tempState=null,installEvent=null;
-let authLoading=false,tempPolling=false,lastMailJson='',combinedLoading=false,combinedRemaining=30,domainsLoaded=false;
+let authLoading=false,tempPolling=false,inboxPolling=false,lastMailJson='',lastInboxJson='',addBusy=false,addTimer=null,combinedLoading=false,combinedRemaining=30,domainsLoaded=false;
 function msg(t,ok){const m=$('msg');m.textContent=t||'';m.className=ok?'ok':'err';m.style.display=t?'block':'none';}
 async function api(path,opts){opts=opts||{};opts.headers=Object.assign({'X-Requested-With':'fetch'},opts.headers||{});
  const r=await fetch(path,opts);let d={};try{d=await r.json()}catch(e){}
@@ -13124,13 +13192,13 @@ function btn(text,fn,cls){const b=el('button',text,cls);b.onclick=fn;return b;}
 async function run(fn){try{await fn();}catch(e){msg(e.message);}}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
- ['auth','temp','gmail','combined','about'].forEach(t=>$('tab-'+t).classList.toggle('hidden',t!==b.dataset.tab));
- if(b.dataset.tab==='temp')run(loadTemp);if(b.dataset.tab==='gmail')run(loadGmail);
+ ['auth','inbox','temp','gmail','combined','about'].forEach(t=>$('tab-'+t).classList.toggle('hidden',t!==b.dataset.tab));
+ if(b.dataset.tab==='inbox')run(loadInbox);if(b.dataset.tab==='temp')run(loadTemp);if(b.dataset.tab==='gmail')run(loadGmail);
  if(b.dataset.tab==='combined')run(loadCombined);window.scrollTo(0,0);});
 /* Authenticator */
 function renderAuth(){const q=$('search').value.toLowerCase(),list=$('authlist');list.innerHTML='';
  const rows=accounts.filter(a=>a.name.toLowerCase().includes(q));
- if(!rows.length)list.append(el('p','No accounts yet. Add one below.','small'));
+ if(!rows.length)list.append(el('p','No accounts yet. Add one above.','small'));
  rows.forEach(a=>{const d=el('div','','item');d.append(el('div',a.name,'name'));
   const c=el('div',a.code?a.code.slice(0,3)+' '+a.code.slice(3):'unreadable','code');
   c.onclick=()=>a.code&&copyText(a.code,a.name+' code');d.append(c);
@@ -13146,8 +13214,22 @@ async function loadAuth(){if(authLoading)return;authLoading=true;try{const d=awa
 setInterval(()=>{if($('app').classList.contains('hidden'))return;remaining--;
  if(remaining<=0)run(loadAuth);else{$('remain').textContent=remaining;$('barfill').style.width=(remaining/30*100)+'%';}},1000);
 $('search').oninput=renderAuth;
-$('addbtn').onclick=()=>run(async()=>{const r=await post('/api/add',{text:$('addtext').value});
- msg(r.message,true);$('addtext').value='';loadAuth();});
+async function submitAdd(){const text=$('addtext').value.trim();
+ if(!text||addBusy)return;addBusy=true;
+ try{const r=await post('/api/add',{text:text});
+  msg(r.message,true);$('addtext').value='';loadAuth();
+ }catch(e){msg(e.message);}finally{addBusy=false;}}
+$('addbtn').onclick=()=>submitAdd();
+/* Paste = add at once, no button tap needed. Typing only
+   auto-adds a complete-looking key after a short pause, so
+   partial typing never error-spams. */
+$('addtext').addEventListener('paste',()=>setTimeout(submitAdd,60));
+$('addtext').addEventListener('input',()=>{clearTimeout(addTimer);
+ const t=$('addtext').value.trim();
+ const looks=/^(otpauth|otpauth-migration):\/\//i.test(t)
+  ||(/^[A-Za-z2-7][A-Za-z2-7\s-]{14,}$/.test(t)&&t.replace(/[\s-]/g,'').length>=16);
+ if(looks)addTimer=setTimeout(submitAdd,900);});
+$('qrbtn').onclick=()=>$('qrfile').click();
 $('qrfile').onchange=e=>run(async()=>{const f=e.target.files[0];if(!f)return;
  const fd=new FormData();fd.append('file',f);const r=await api('/api/add-qr',{method:'POST',body:fd});
  msg(r.message,true);loadAuth();e.target.value='';});
@@ -13163,6 +13245,26 @@ async function restoreFile(f){if(!f)return;const fd=new FormData();fd.append('fi
  const r=await api('/api/restore',{method:'POST',body:fd});msg(r.message,true);loadAuth();loadCombined();}
 $('restorefile').onchange=e=>run(()=>restoreFile(e.target.files[0]));
 document.querySelectorAll('.restorefile').forEach(x=>x.onchange=e=>run(()=>restoreFile(e.target.files[0])));
+/* Inbox: Gmail + Temporary Email codes together */
+function fmtWhen(iso){if(!iso)return'';const d=new Date(iso);
+ return isNaN(d)?iso:d.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
+function renderInbox(d){const box=$('unifiedinbox');
+ box.innerHTML=d.items.length?'':'<p class="small">No codes yet.</p>';
+ d.items.forEach(m=>{const x=el('div','','item');
+  x.append(el('div',m.subject||'(no subject)','name'),
+   el('div',m.source_label+' · From: '+(m.sender||'Unknown')+' · To: '+m.email,'small'),
+   el('div',fmtWhen(m.received_at),'small'));
+  if(m.otp){const c=el('div','🔑 OTP: '+m.otp,'code');
+   c.onclick=()=>copyText(m.otp,'OTP');x.append(c);}
+  box.append(x);});
+ lastInboxJson=JSON.stringify(d.items);}
+async function loadInbox(){renderInbox(await api('/api/inbox'));}
+async function pollInbox(){
+ if(inboxPolling||document.hidden||$('tab-inbox').classList.contains('hidden'))return;
+ inboxPolling=true;
+ try{const d=await api('/api/inbox');
+  if(JSON.stringify(d.items)!==lastInboxJson)renderInbox(d);
+ }catch(e){}finally{inboxPolling=false;}}
 /* Temporary Email */
 function mailItem(m,read){const d=el('div','','item');
  d.append(el('div',m.subject||'(no subject)','name'),
@@ -13309,7 +13411,7 @@ $('logout').onclick=()=>run(async()=>{await post('/api/logout');location.reload(
  $('who').textContent=me.name||('@'+me.username)||('User '+me.user_id);
  $('app').classList.remove('hidden');$('bottomnav').classList.remove('hidden');
  await loadAuth();$('remain').textContent=remaining;
- setInterval(()=>{pollTemp();
+ setInterval(()=>{pollTemp();pollInbox();
   if(!document.hidden&&!$('tab-combined').classList.contains('hidden')){
    combinedRemaining--;if(combinedRemaining<=0)run(loadCombined);}},1000);
 }catch(e){$('login').classList.remove('hidden');}})();
