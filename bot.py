@@ -780,7 +780,12 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_gmail_otp_history_user "
                 "ON gmail_otp_history(user_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_temp_emails_user "
-                "ON temp_emails(user_id, status)"):
+                "ON temp_emails(user_id, status)",
+                # Authenticator taps/list refresh look accounts up
+                # by user on the event loop; on a 0.25 vCPU host a
+                # table scan there is felt as a late code.
+                "CREATE INDEX IF NOT EXISTS idx_accounts_user "
+                "ON accounts(user_id, name)"):
             try:
                 self.conn.execute(index_sql)
             except sqlite3.Error:
@@ -3608,8 +3613,57 @@ def _strip_css_fragments(text: str) -> str:
     return text
 
 
+# JavaScript leaked from the inbox page itself (not the mail):
+# entry blocks carry a delete-link handler like
+# $('#link_cancelDeleteMail_12345678').on('click', function(){...})
+# and the segment slicing in parse_kuku_inbox can cut it away from
+# its <script> tags, so _strip_html never removes it and the raw
+# fragment was picked as the subject (screenshot 2027-01-02).
+_JS_FRAGMENT_RE = re.compile(
+    r"\$\s*\(\s*['\"][^'\"]*['\"]\s*\)"
+    r"|link_(?:cancelDeleteMail|maildata|deleteMail)_\d+"
+    r"|\.\s*(?:on|click|bind|addEventListener)\s*\("
+    r"|\bfunction\s*\([^)]*\)\s*\{"
+    r"|\b(?:document|window)\s*\.\s*\w+\s*\("
+    r"|\bopenMailData\s*\(",
+    re.I)
+
+
+def _is_js_fragment(text: str) -> bool:
+    """True for a leaked JavaScript fragment — never a
+    subject/sender."""
+    return bool(_JS_FRAGMENT_RE.search(text or ""))
+
+
+def _strip_js_fragments(text: str) -> str:
+    """Remove leaked page JavaScript (jQuery handlers, delete-link
+    ids) from extracted mail text, so it is never shown as the
+    subject and its id digits are never taken as an OTP."""
+    text = text or ""
+    if not _is_js_fragment(text):
+        return text
+    # Whole jQuery chain: $('#id').on('click', function(){ ... });
+    text = re.sub(
+        r"(?s)\$\s*\(\s*['\"][^'\"]*['\"]\s*\)"
+        r"(?:\s*\.\s*\w+\s*\((?:[^()]|\([^()]*\))*\))*\s*;?",
+        " ", text)
+    text = re.sub(
+        r"(?i)\blink_(?:cancelDeleteMail|maildata|deleteMail)_\d+\b",
+        " ", text)
+    text = re.sub(r"(?i)\bopenMailData\s*\([^)]*\)\s*;?", " ", text)
+    # Leftover handler pieces: .on('click', function() { return ... }
+    text = re.sub(
+        r"(?is)\.\s*(?:on|click|bind|addEventListener)\s*\([^)]*\)?",
+        " ", text)
+    text = re.sub(r"(?i)\bfunction\s*\([^)]*\)\s*\{?", " ", text)
+    text = re.sub(
+        r"(?i)\b(?:document|window)\s*\.\s*\w+\s*\([^)]*\)", " ", text)
+    return text
+
+
 def _clean_email_text(text: str) -> str:
-    text = _strip_css_fragments(_strip_html(text or ""))
+    text = _strip_js_fragments(
+        _strip_css_fragments(_strip_html(text or "")))
     text = re.sub(r"https?://\S+", " ", text)          # URLs (ids in links)
     text = re.sub(r"\b\d{9,}\b", " ", text)            # long ids/numbers
     return re.sub(r"[ \t]+", " ", text)
@@ -5669,12 +5723,13 @@ def _clean_mail_field(text: str) -> str:
         value = re.sub(r"javascript\s*:\s*void\s*\(\s*0\s*\)\s*;?",
                        " ", value, flags=re.I)
         value = re.sub(r"[a-zA-Z-]+\s*:\s*[^;\s]+\s*;", " ", value)
-    value = _strip_css_fragments(value)
+    value = _strip_js_fragments(_strip_css_fragments(value))
     value = re.sub(r"\s+", " ", value).strip(" \t\"\'<>;{}")
     # Kuku header label, not part of the sender: 送信元: LBank
     value = re.sub(r"^(?:\u9001\u4fe1\u5143|\u5dee\u51fa\u4eba)"
                    r"\s*[:\uff1a]\s*", "", value)
-    return "" if _is_css_fragment(value) else value
+    return "" if (_is_css_fragment(value)
+                  or _is_js_fragment(value)) else value
 
 
 def _clean_mail_sender(text: str) -> str:
@@ -5725,7 +5780,8 @@ def _kuku_entry_fields(segment_html: str,
              if line and "[OK]" not in line
              and line not in ("-", "・", "未読", "既読")
              and not _is_mail_time_line(line)
-             and not _is_css_fragment(line)]
+             and not _is_css_fragment(line)
+             and not _is_js_fragment(line)]
     emails = [e.lower() for e in _EMAIL_FIND_RE.findall(
         html.unescape(segment_html))]
     recipient = next((e for e in emails if e in known_emails), "")
@@ -5812,7 +5868,8 @@ def parse_kuku_inbox(text: str,
 
 def parse_kuku_mail_content(text: str) -> str:
     """Plain-text body from the smphone.app.recv.view.php HTML."""
-    body = _strip_css_fragments(_strip_html(text))
+    body = _strip_js_fragments(
+        _strip_css_fragments(_strip_html(text)))
     body = body.replace("[OK]", " ")
     lines = [re.sub(r"[ \t]+", " ", line).strip()
              for line in body.splitlines()]
@@ -10567,6 +10624,19 @@ def all_codes_text(st: BotState, uid: int, rows=None,
     return "\n".join(lines)
 
 
+def _next_otp_refresh_delay(now: float | None = None) -> float:
+    """Seconds until the next code-refresh tick, aligned to the
+    epoch 5s grid (the 30s TOTP window is a multiple of it).
+    Sleeping a flat 5s from whenever the view opened left the
+    expired code on screen up to 5s past rollover — the new
+    Authenticator code looked late. Aligned, the edit lands
+    just after each boundary, rollover included."""
+    moment = time.time() if now is None else now
+    delay = OTP_EDIT_INTERVAL_SECONDS - (
+        moment % OTP_EDIT_INTERVAL_SECONDS)
+    return delay + 0.05
+
+
 async def refresh_message(context, chat_id: int, message_id: int,
                           text_fn, reply_markup=None,
                           markup_fn=None) -> None:
@@ -10577,7 +10647,7 @@ async def refresh_message(context, chat_id: int, message_id: int,
     st = state(context)
     try:
         while True:
-            await asyncio.sleep(OTP_EDIT_INTERVAL_SECONDS)
+            await asyncio.sleep(_next_otp_refresh_delay())
             try:
                 await context.bot.edit_message_text(
                     chat_id=chat_id,
@@ -10689,7 +10759,13 @@ async def show_all_codes(update: Update, context) -> None:
         parse_mode=ParseMode.HTML,
         ttl=None, reply_markup=keyboard
     )
-    start_refresh(context, message, lambda: all_codes_text(st, user_id(update)), keyboard)
+    # Refresh from the rows already fetched: re-querying the DB
+    # every 5s per open code view is pure event-loop load on a
+    # small host; reopening My Accounts picks up add/rename/delete.
+    start_refresh(context, message,
+                  lambda: all_codes_text(st, user_id(update),
+                                         rows=rows),
+                  keyboard)
 
 
 # --------------------------------------------------------------------------
