@@ -5566,6 +5566,16 @@ def _kuku_ng_message(text: str) -> str:
     return "That name was rejected. Try another one."
 
 
+def _kuku_ng_is_deterministic(text: str) -> bool:
+    """True for NG: replies retrying cannot change (name too
+    long / bad characters / reserved word / already taken).
+    An unrecognised NG: (e.g. a stale-token or recaptcha
+    refusal) may pass after a session refresh, so it retries."""
+    return any(marker in text for marker in (
+        "長すぎ", "使用できない文字", "使用できない単語",
+        "既に使用", "登録済"))
+
+
 def _kuku_is_challenge(status: int, text: str) -> bool:
     if status in (403, 429, 503) and any(
             marker in text.lower() for marker in _KUKU_CHALLENGE_MARKERS):
@@ -6068,43 +6078,108 @@ class KukuClient:
                 await self._refresh_session(sess)
         raise KukuError("login ID/password not found")
 
+    async def _custom_address_exists(self, sess: dict,
+                                     address: str) -> bool:
+        """True if this session already owns ``address``. Used
+        when a manual-add attempt failed transiently but may
+        have created the address anyway: the retry's name
+        check then says taken, and that must not be reported
+        as someone else's address. A challenge propagates
+        (back off, never bypass); other failures just mean
+        "not verified"."""
+        try:
+            return address in [e.lower() for e, _n in
+                               await self.list_addresses(sess)]
+        except KukuChallenge:
+            raise
+        except KukuError:
+            return False
+
     async def create_custom_address(self, sess: dict, name: str,
                                     domain: str) -> str:
         """Create name@domain via checkNewMailUser +
-        addMailAddrByManual (the ja.php manual-address flow).
-        Raises KukuNameTaken (with Kuku.lu's digit suggestion)
-        when the name is already used on that domain."""
-        text = await self._request(sess, "GET", "/index.php", params={
-            "action": "checkNewMailUser", "nopost": "1",
-            "csrf_token_check": sess["csrf"],
-            "newdomain": domain, "newuser": name,
-        })
-        text = text.strip()
-        if text.startswith("OFFER:"):
-            parts = text[len("OFFER:"):].split(",")
-            suggested = parts[1].strip().lower() \
-                if len(parts) > 1 and parts[1].strip() else None
-            raise KukuNameTaken(name, domain, suggested)
-        if text.startswith("NG:"):
-            raise KukuError(_kuku_ng_message(text))
-        if text != "OK":
-            self._check_ok(text)
-            raise KukuError("name could not be checked")
-        text = await self._request(sess, "GET", "/index.php", params={
-            "action": "addMailAddrByManual", "nopost": "1",
-            "by_system": "1", "t": str(int(time.time())),
-            "csrf_token_check": sess["csrf"],
-            "newdomain": domain, "newuser": name,
-            "recaptcha_token": "",
-        })
-        match = re.search(
-            r"OK:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", text)
-        if match:
-            return match.group(1).lower()
-        if text.strip().startswith("NG:"):
-            raise KukuError(_kuku_ng_message(text.strip()))
-        self._check_ok(text)
-        raise KukuError("address was not created")
+        addMailAddrByManual (the ja.php manual-address flow),
+        retrying transient failures after a session/CSRF
+        refresh like create_address does — one stale token
+        used to kill Custom Email outright while New Email
+        recovered. Raises KukuNameTaken (with Kuku.lu's digit
+        suggestion) immediately when the name is already
+        used on that domain, and KukuChallenge immediately
+        on a block page (never retried or bypassed).
+        Deterministic NG: replies (reserved word, bad
+        characters, too long, taken) are not retried."""
+        address = f"{name}@{domain}".lower()
+        last_exc: KukuError = KukuError("address was not created")
+        manual_attempted = False
+        for attempt in range(3):
+            try:
+                text = await self._request(
+                    sess, "GET", "/index.php", params={
+                        "action": "checkNewMailUser", "nopost": "1",
+                        "csrf_token_check": sess["csrf"],
+                        "newdomain": domain, "newuser": name,
+                    })
+                text = text.strip()
+                if text.startswith("OFFER:"):
+                    if manual_attempted and \
+                            await self._custom_address_exists(
+                                sess, address):
+                        return address
+                    parts = text[len("OFFER:"):].split(",")
+                    suggested = parts[1].strip().lower() \
+                        if len(parts) > 1 and parts[1].strip() else None
+                    raise KukuNameTaken(name, domain, suggested)
+                if text.startswith("NG:"):
+                    if manual_attempted and \
+                            await self._custom_address_exists(
+                                sess, address):
+                        return address
+                    exc = KukuError(_kuku_ng_message(text))
+                    exc.deterministic = _kuku_ng_is_deterministic(text)
+                    raise exc
+                if text != "OK":
+                    self._check_ok(text)
+                    raise KukuError("name could not be checked")
+                manual_attempted = True
+                text = await self._request(
+                    sess, "GET", "/index.php", params={
+                        "action": "addMailAddrByManual", "nopost": "1",
+                        "by_system": "1", "t": str(int(time.time())),
+                        "csrf_token_check": sess["csrf"],
+                        "newdomain": domain, "newuser": name,
+                        "recaptcha_token": "",
+                    })
+                match = re.search(
+                    r"OK:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+"
+                    r"\.[A-Za-z]{2,})", text)
+                if match:
+                    return match.group(1).lower()
+                if text.strip().startswith("NG:"):
+                    ng_text = text.strip()
+                    if await self._custom_address_exists(
+                            sess, address):
+                        return address
+                    exc = KukuError(_kuku_ng_message(ng_text))
+                    exc.deterministic = _kuku_ng_is_deterministic(
+                        ng_text)
+                    raise exc
+                self._check_ok(text)
+                raise KukuError("address was not created")
+            except (KukuChallenge, KukuNameTaken):
+                raise
+            except KukuError as exc:
+                if getattr(exc, "deterministic", False):
+                    raise
+                last_exc = exc
+            if attempt < 2:
+                await self._sleep(0.3 * (attempt + 1))
+                try:
+                    await self._refresh_session(sess)
+                except KukuChallenge:
+                    raise
+                except KukuError:
+                    pass
+        raise last_exc
 
     async def list_addresses(self, sess: dict) -> list[tuple[str, str | None]]:
         text = await self._request(
@@ -6448,7 +6523,8 @@ async def cmd_tempemail(update: Update,
     await show_temp_menu(update, context)
 
 
-def _temp_error_text(exc: Exception) -> str:
+def _temp_error_text(exc: Exception,
+                     action: str = "New Email") -> str:
     if isinstance(exc, KukuChallenge):
         return ("⚠️ Temporary Email is temporarily busy. "
                 "Please wait a few minutes and try again — "
@@ -6460,18 +6536,19 @@ def _temp_error_text(exc: Exception) -> str:
                 "🔑 Login ID/Password. The old account stays "
                 "saved there.")
     return ("⚠️ Temporary Email could not be reached just now. "
-            "Please tap New Email again in a minute.")
+            f"Please tap {action} again in a minute.")
 
 
 async def _temp_handle_error(update: Update, context, uid: int,
-                             exc: Exception, edit: bool = False) -> None:
+                             exc: Exception, edit: bool = False,
+                             action: str = "New Email") -> None:
     st = state(context)
     if isinstance(exc, KukuSessionDead):
         st.db.set_temp_session_status(uid, "dead")
     elif isinstance(exc, KukuChallenge):
         _temp_backoff(st, uid)
     log.info("Temp email error user %s: %s", uid, type(exc).__name__)
-    await _temp_show(update, context, _temp_error_text(exc),
+    await _temp_show(update, context, _temp_error_text(exc, action),
                      temp_menu_keyboard(st, uid), edit=edit)
 
 
@@ -6622,7 +6699,8 @@ async def finish_temp_custom_name(update: Update, context,
             _save_temp_session(st, uid, sess)
     except KukuError as exc:
         st.clear_pending(uid)
-        await _temp_handle_error(update, context, uid, exc)
+        await _temp_handle_error(update, context, uid, exc,
+                                 action="Custom Email")
         return
     st.set_pending(uid, "temp_custom_domain",
                    {"name": name, "domains": domains})
@@ -6686,7 +6764,8 @@ async def temp_custom_create(update: Update, context, name: str,
                 InlineKeyboardMarkup(buttons), edit=True)
             return
         except KukuError as exc:
-            await _temp_handle_error(update, context, uid, exc, edit=True)
+            await _temp_handle_error(update, context, uid, exc,
+                                     edit=True, action="Custom Email")
             return
     count = st.db.count_temp_emails(uid)
     keyboard = InlineKeyboardMarkup([
@@ -12297,7 +12376,8 @@ def build_web_app(st: BotState) -> web.Application:
                     if exc.suggested else "")
             return _json_error(f"That address is taken.{hint}", 409)
         except KukuError as exc:
-            return _json_error(_temp_error_text(exc), 502)
+            return _json_error(
+                _temp_error_text(exc, "Custom Email"), 502)
         out = await offload(_temp_state, uid)
         out.update(email=address, message=f"Custom email: {address}")
         return web.json_response(out)
